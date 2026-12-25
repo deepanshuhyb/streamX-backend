@@ -31,6 +31,10 @@ const allowedOrigins = [
   "https://www.streamxtv.pro",
   "http://streamxtv.pro",
   "http://www.streamxtv.pro",
+  "https://streamxtv.cloud",
+  "https://www.streamxtv.cloud",
+  "http://streamxtv.cloud",
+  "http://www.streamxtv.cloud",
   "https://api.streamxtv.sbs",
   "http://localhost:3000",
   "http://localhost:5173",
@@ -57,10 +61,10 @@ const corsOptions: CorsOptions = {
       return callback(null, true);
     }
 
-    // Match streamxtv.pro and all variants (http, https, www, subdomains, ports)
-    const streamxtvProPattern = /^https?:\/\/([a-z0-9-]+\.)*streamxtv\.pro(:[0-9]+)?$/i;
+    // Match streamxtv.pro and streamxtv.cloud and all variants (http, https, www, subdomains, ports)
+    const streamxtvDomainPattern = /^https?:\/\/([a-z0-9-]+\.)*streamxtv\.(pro|cloud)(:[0-9]+)?$/i;
 
-    if (allowedOrigins.includes(origin) || streamxtvProPattern.test(origin)) {
+    if (allowedOrigins.includes(origin) || streamxtvDomainPattern.test(origin)) {
       console.log("[cors] Allowed by CORS");
       return callback(null, true);
     }
