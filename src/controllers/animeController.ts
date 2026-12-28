@@ -1,5 +1,6 @@
 import axios from "axios";
 import https from "https";
+import { SocksProxyAgent } from "socks-proxy-agent";
 import type { Request, Response } from "express";
 
 const httpsAgent = new https.Agent({
@@ -90,37 +91,95 @@ const formatAnimeCard = (item: any) => ({
     NO_IMAGE,
 });
 
+const DEFAULT_ANILIST_PROXIES = ["socks5h://127.0.0.1:40000", "socks5h://127.0.0.1:10800"];
+const STICKY_PROXY_TTL_MS = 15 * 60 * 1000;
+const proxyAgentCache = new Map<string, SocksProxyAgent>();
+let stickyProxy: { url: string; until: number } | null = null;
+
+function getConfiguredProxies(): string[] {
+  const raw = process.env.ANILIST_PROXY_URLS;
+  if (raw === undefined) return DEFAULT_ANILIST_PROXIES;
+  const trimmed = raw.trim();
+  if (!trimmed || trimmed.toLowerCase() === "none") return [];
+  return trimmed
+    .split(",")
+    .map((s) => s.trim())
+    .filter(Boolean);
+}
+
+function getProxyAgent(proxyUrl: string): SocksProxyAgent {
+  let agent = proxyAgentCache.get(proxyUrl);
+  if (!agent) {
+    agent = new SocksProxyAgent(proxyUrl);
+    proxyAgentCache.set(proxyUrl, agent);
+  }
+  return agent;
+}
+
 const fetchAniList = async (
   query: string,
   variables: Record<string, any>,
-  retries = 5,
 ): Promise<any> => {
+  const proxies = getConfiguredProxies();
+  const candidates: (string | null)[] = [];
+  const activeSticky =
+    stickyProxy && stickyProxy.until > Date.now() && proxies.includes(stickyProxy.url)
+      ? stickyProxy.url
+      : null;
+
+  if (activeSticky) {
+    candidates.push(activeSticky);
+  }
+  candidates.push(null);
+  for (const p of proxies) {
+    if (p !== activeSticky) candidates.push(p);
+  }
+
   let lastError: any;
-  for (let i = 0; i < retries; i++) {
-    try {
-      const res = await axios.post(
-        ANILIST_BASE,
-        { query, variables },
-        {
-          headers: {
-            "Content-Type": "application/json",
-            Accept: "application/json",
+  for (const candidate of candidates) {
+    const label = candidate ? `proxy(${candidate})` : "direct";
+    const agent = candidate ? getProxyAgent(candidate) : httpsAgent;
+
+    for (let attempt = 0; attempt < 2; attempt++) {
+      try {
+        const res = await axios.post(
+          ANILIST_BASE,
+          { query, variables },
+          {
+            headers: {
+              "Content-Type": "application/json",
+              Accept: "application/json",
+              "User-Agent": "StreamXTV/2.0 (+https://streamxtv.pro)",
+            },
+            httpAgent: candidate ? agent : undefined,
+            httpsAgent: agent,
+            proxy: false,
+            timeout: 8000,
           },
-          httpsAgent,
-          timeout: 15000,
-        },
-      );
-      return res.data;
-    } catch (err: any) {
-      lastError = err;
-      const status = err?.response?.status;
-      console.warn(
-        `AniList Request Fail (${i + 1}/${retries}): ${err.message}`,
-      );
-      if (status === 404) throw err;
-      // AniList rate limits at ~90 req/min; back off if 429
-      const waitMs = status === 429 ? 2000 * (i + 1) : 1000 * (i + 1);
-      await new Promise((r) => setTimeout(r, waitMs));
+        );
+        if (res.data?.errors?.length && !res.data?.data) {
+          throw new Error(res.data.errors[0]?.message || "AniList GraphQL error");
+        }
+        if (candidate) {
+          stickyProxy = { url: candidate, until: Date.now() + STICKY_PROXY_TTL_MS };
+        } else {
+          stickyProxy = null;
+        }
+        return res.data;
+      } catch (err: any) {
+        lastError = err;
+        const status = err?.response?.status;
+        console.warn(`AniList ${label} fail (${attempt + 1}/2): ${err.message}`);
+        if (status === 404) throw err;
+        // Cloudflare WAF 403 or dead local proxy -> fail over to next transport immediately
+        if (status === 403 || err?.code === "ECONNREFUSED") {
+          if (candidate && stickyProxy?.url === candidate) stickyProxy = null;
+          break;
+        }
+        if (attempt === 0) {
+          await new Promise((r) => setTimeout(r, status === 429 ? 1200 : 350));
+        }
+      }
     }
   }
   throw lastError;
@@ -227,17 +286,20 @@ const discoverAnime = async (req: Request, res: Response): Promise<void> => {
   try {
     const data = await fetchAniList(DISCOVER_QUERY, variables);
     const pageData = data?.data?.Page;
-    const results = (pageData?.media || [])
+    if (!pageData) {
+      throw new Error("AniList returned empty page payload");
+    }
+    const results = (pageData.media || [])
       .filter(hasCoverImage)
       .map(formatAnimeCard);
     res.json({
       page,
-      totalPages: pageData?.pageInfo?.lastPage || 1,
+      totalPages: pageData.pageInfo?.lastPage || 1,
       results,
     });
   } catch (err: any) {
     console.error("Anime Discover Error:", err.message);
-    res.status(200).json({ page, totalPages: 1, results: [] });
+    res.status(502).json({ error: "Failed to load anime catalog." });
   }
 };
 
@@ -366,13 +428,17 @@ const searchAnime = async (req: Request, res: Response): Promise<void> => {
       search: query,
       perPage: 24,
     });
-    const results = (data?.data?.Page?.media || [])
+    const pageData = data?.data?.Page;
+    if (!pageData) {
+      throw new Error("AniList returned empty search payload");
+    }
+    const results = (pageData.media || [])
       .filter(hasCoverImage)
       .map(formatAnimeCard);
     res.json({ results });
   } catch (err: any) {
     console.error("Anime Search Error:", err.message);
-    res.status(200).json({ results: [] });
+    res.status(502).json({ error: "Failed to search anime." });
   }
 };
 
@@ -382,13 +448,17 @@ const getAnimeTrending = async (
 ): Promise<void> => {
   try {
     const data = await fetchAniList(TRENDING_QUERY, { perPage: 24 });
-    const results = (data?.data?.Page?.media || [])
+    const pageData = data?.data?.Page;
+    if (!pageData) {
+      throw new Error("AniList returned empty trending payload");
+    }
+    const results = (pageData.media || [])
       .filter(hasCoverImage)
       .map(formatAnimeCard);
     res.json({ results });
   } catch (err: any) {
     console.error("Anime Trending Error:", err.message);
-    res.status(200).json({ results: [] });
+    res.status(502).json({ error: "Failed to load trending anime." });
   }
 };
 

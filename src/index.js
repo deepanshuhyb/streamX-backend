@@ -11,11 +11,17 @@ dotenv.config({
 const startServer = async () => {
   try {
     // await connectDB();
-    const port = process.env.PORT || 3000;
-    app.listen(port, () => {
-      console.log(`Server is running on port ${port}`);
+    const port = Number(process.env.PORT) || 3000;
+    const host = process.env.HOST;
+    const onReady = () => {
+      console.log(`Server is running on ${host ? `${host}:` : "port "}${port}`);
       startKeepAlive(port);
-    });
+    };
+    if (host) {
+      app.listen(port, host, onReady);
+    } else {
+      app.listen(port, onReady);
+    }
   } catch (error) {
     console.error("Failed to start the server:", error);
     process.exit(1);

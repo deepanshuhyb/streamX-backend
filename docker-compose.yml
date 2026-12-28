@@ -3,13 +3,15 @@ services:
     build: .
     container_name: streamx-backend
     restart: unless-stopped
-    # Bind to 127.0.0.1 so traffic is only accessible via the local reverse proxy (Caddy/Nginx)
-    # If you want to test directly via public IP:PORT, change to "3000:3000"
-    ports:
-      - "127.0.0.1:3000:3000"
+    # Host networking lets the container reach local SOCKS5 egress proxies
+    # (warp-proxy :40000 / mullvad-proxy :10800) when AniList blocks VPS IP.
+    # HOST=127.0.0.1 keeps :3000 bound strictly to loopback for Nginx.
+    network_mode: host
     environment:
       - NODE_ENV=production
+      - HOST=127.0.0.1
       - PORT=3000
+      - ANILIST_PROXY_URLS=${ANILIST_PROXY_URLS:-socks5h://127.0.0.1:40000,socks5h://127.0.0.1:10800}
     deploy:
       resources:
         limits:
