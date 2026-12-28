@@ -5,6 +5,7 @@ import { cacheMiddleware } from "../middlewares/cache.ts";
 
 const router = Router();
 const cache = cacheMiddleware(600); // 10-minute cache TTL
+const animeCache = cacheMiddleware(1800); // 30-minute cache TTL for AniList catalog/metadata
 
 router.get("/search", cache, tmdbController.searchGlobal);
 
@@ -24,12 +25,12 @@ router.get("/new-releases", cache, tmdbController.getNewReleases);
 router.get("/person/:id", cache, tmdbController.getPerson);
 
 // --- Anime (AniList) ---
-router.get("/anime", cache, animeController.discoverAnime);
+router.get("/anime", animeCache, animeController.discoverAnime);
 router.get("/anime/search", cache, animeController.searchAnime);
-router.get("/anime/trending", cache, animeController.getAnimeTrending);
-router.get("/anime/genres", cache, animeController.getAnimeGenres);
-router.get("/anime/:id", cache, animeController.getAnimeDetails);
-router.get("/anime/:id/episodes", cache, animeController.getAnimeEpisodes);
+router.get("/anime/trending", animeCache, animeController.getAnimeTrending);
+router.get("/anime/genres", animeCache, animeController.getAnimeGenres);
+router.get("/anime/:id", animeCache, animeController.getAnimeDetails);
+router.get("/anime/:id/episodes", animeCache, animeController.getAnimeEpisodes);
 
 router.get("/test", (req, res) => {
   res.json({ message: "API is working!" });

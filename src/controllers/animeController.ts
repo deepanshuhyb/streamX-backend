@@ -91,10 +91,27 @@ const formatAnimeCard = (item: any) => ({
     NO_IMAGE,
 });
 
-const DEFAULT_ANILIST_PROXIES = ["socks5h://127.0.0.1:40000", "socks5h://127.0.0.1:10800"];
-const STICKY_PROXY_TTL_MS = 15 * 60 * 1000;
+const DEFAULT_ANILIST_PROXIES = [
+  "socks5h://127.0.0.1:10802",
+  "socks5h://127.0.0.1:10803",
+  "socks5h://127.0.0.1:10804",
+  "socks5h://127.0.0.1:10805",
+  "socks5h://127.0.0.1:10806",
+  "socks5h://127.0.0.1:10807",
+  "socks5h://127.0.0.1:10808",
+  "socks5h://127.0.0.1:10809",
+  "socks5h://127.0.0.1:10810",
+  "socks5h://127.0.0.1:40000",
+  "socks5h://127.0.0.1:10800",
+];
+const DIRECT_KEY = "__direct__";
 const proxyAgentCache = new Map<string, SocksProxyAgent>();
-let stickyProxy: { url: string; until: number } | null = null;
+const cooldownUntil = new Map<string, number>();
+const inflightQueries = new Map<string, Promise<any>>();
+const staleCache = new Map<string, { data: any; expiresAt: number }>();
+const STALE_TTL_MS = 24 * 60 * 60 * 1000;
+const STALE_MAX = 400;
+let rrCursor = 0;
 
 function getConfiguredProxies(): string[] {
   const raw = process.env.ANILIST_PROXY_URLS;
@@ -116,73 +133,128 @@ function getProxyAgent(proxyUrl: string): SocksProxyAgent {
   return agent;
 }
 
+function isCoolingDown(key: string, now: number): boolean {
+  const until = cooldownUntil.get(key);
+  if (!until) return false;
+  if (now >= until) {
+    cooldownUntil.delete(key);
+    return false;
+  }
+  return true;
+}
+
+function putStale(key: string, data: any): void {
+  if (staleCache.size >= STALE_MAX) {
+    const first = staleCache.keys().next().value;
+    if (first !== undefined) staleCache.delete(first);
+  }
+  staleCache.set(key, { data, expiresAt: Date.now() + STALE_TTL_MS });
+}
+
+function getStale(key: string): any | null {
+  const entry = staleCache.get(key);
+  if (!entry) return null;
+  if (Date.now() > entry.expiresAt) {
+    staleCache.delete(key);
+    return null;
+  }
+  return entry.data;
+}
+
+async function runAniListRequest(
+  query: string,
+  variables: Record<string, any>,
+  cacheKey: string,
+): Promise<any> {
+  const now = Date.now();
+  const proxies = getConfiguredProxies();
+
+  // Build ordered transports: healthy direct first, then round-robin healthy proxies
+  const healthyProxies = proxies.filter((p) => !isCoolingDown(p, now));
+  const rotatedProxies: string[] = [];
+  if (healthyProxies.length > 0) {
+    const start = rrCursor % healthyProxies.length;
+    rrCursor = (rrCursor + 1) % healthyProxies.length;
+    for (let i = 0; i < healthyProxies.length; i++) {
+      rotatedProxies.push(healthyProxies[(start + i) % healthyProxies.length]);
+    }
+  }
+
+  const candidates: (string | null)[] = [];
+  if (!isCoolingDown(DIRECT_KEY, now)) candidates.push(null);
+  candidates.push(...rotatedProxies);
+  if (candidates.length === 0) {
+    candidates.push(null, ...proxies.slice(0, 3));
+  }
+
+  const maxTries = Math.min(candidates.length, 4);
+  let lastError: any;
+
+  for (let idx = 0; idx < maxTries; idx++) {
+    const candidate = candidates[idx];
+    const transportKey = candidate ?? DIRECT_KEY;
+    const label = candidate ? `proxy(${candidate})` : "direct";
+    const agent = candidate ? getProxyAgent(candidate) : httpsAgent;
+
+    try {
+      const res = await axios.post(
+        ANILIST_BASE,
+        { query, variables },
+        {
+          headers: {
+            "Content-Type": "application/json",
+            Accept: "application/json",
+            "User-Agent": "StreamXTV/2.0 (+https://streamxtv.pro)",
+          },
+          httpAgent: candidate ? agent : undefined,
+          httpsAgent: agent,
+          proxy: false,
+          timeout: 4500,
+        },
+      );
+      if (res.data?.errors?.length && !res.data?.data) {
+        throw new Error(res.data.errors[0]?.message || "AniList GraphQL error");
+      }
+      putStale(cacheKey, res.data);
+      return res.data;
+    } catch (err: any) {
+      lastError = err;
+      const status = err?.response?.status;
+      console.warn(`AniList ${label} fail (${idx + 1}/${maxTries}): ${err.message}`);
+      if (status === 404) throw err;
+
+      if (status === 403) {
+        cooldownUntil.set(transportKey, Date.now() + 15 * 60 * 1000);
+      } else if (status === 429) {
+        const retrySec = Number(err?.response?.headers?.["retry-after"]) || 45;
+        cooldownUntil.set(transportKey, Date.now() + Math.min(retrySec, 90) * 1000);
+      } else {
+        cooldownUntil.set(transportKey, Date.now() + 2 * 60 * 1000);
+      }
+    }
+  }
+
+  const stale = getStale(cacheKey);
+  if (stale) {
+    console.warn(`AniList serving stale fallback for ${cacheKey.slice(0, 60)}`);
+    return stale;
+  }
+  throw lastError;
+}
+
 const fetchAniList = async (
   query: string,
   variables: Record<string, any>,
 ): Promise<any> => {
-  const proxies = getConfiguredProxies();
-  const candidates: (string | null)[] = [];
-  const activeSticky =
-    stickyProxy && stickyProxy.until > Date.now() && proxies.includes(stickyProxy.url)
-      ? stickyProxy.url
-      : null;
+  const cacheKey = `${query.trim().slice(0, 40)}:${JSON.stringify(variables)}`;
+  const existing = inflightQueries.get(cacheKey);
+  if (existing) return existing;
 
-  if (activeSticky) {
-    candidates.push(activeSticky);
-  }
-  candidates.push(null);
-  for (const p of proxies) {
-    if (p !== activeSticky) candidates.push(p);
-  }
-
-  let lastError: any;
-  for (const candidate of candidates) {
-    const label = candidate ? `proxy(${candidate})` : "direct";
-    const agent = candidate ? getProxyAgent(candidate) : httpsAgent;
-
-    for (let attempt = 0; attempt < 2; attempt++) {
-      try {
-        const res = await axios.post(
-          ANILIST_BASE,
-          { query, variables },
-          {
-            headers: {
-              "Content-Type": "application/json",
-              Accept: "application/json",
-              "User-Agent": "StreamXTV/2.0 (+https://streamxtv.pro)",
-            },
-            httpAgent: candidate ? agent : undefined,
-            httpsAgent: agent,
-            proxy: false,
-            timeout: 8000,
-          },
-        );
-        if (res.data?.errors?.length && !res.data?.data) {
-          throw new Error(res.data.errors[0]?.message || "AniList GraphQL error");
-        }
-        if (candidate) {
-          stickyProxy = { url: candidate, until: Date.now() + STICKY_PROXY_TTL_MS };
-        } else {
-          stickyProxy = null;
-        }
-        return res.data;
-      } catch (err: any) {
-        lastError = err;
-        const status = err?.response?.status;
-        console.warn(`AniList ${label} fail (${attempt + 1}/2): ${err.message}`);
-        if (status === 404) throw err;
-        // Cloudflare WAF 403 or dead local proxy -> fail over to next transport immediately
-        if (status === 403 || err?.code === "ECONNREFUSED") {
-          if (candidate && stickyProxy?.url === candidate) stickyProxy = null;
-          break;
-        }
-        if (attempt === 0) {
-          await new Promise((r) => setTimeout(r, status === 429 ? 1200 : 350));
-        }
-      }
-    }
-  }
-  throw lastError;
+  const promise = runAniListRequest(query, variables, cacheKey).finally(() => {
+    inflightQueries.delete(cacheKey);
+  });
+  inflightQueries.set(cacheKey, promise);
+  return promise;
 };
 
 const DISCOVER_QUERY = `

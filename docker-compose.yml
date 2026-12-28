@@ -4,14 +4,14 @@ services:
     container_name: streamx-backend
     restart: unless-stopped
     # Host networking lets the container reach local SOCKS5 egress proxies
-    # (warp-proxy :40000 / mullvad-proxy :10800) when AniList blocks VPS IP.
+    # (Mullvad :10800..:10810 / WARP :40000) when AniList blocks VPS IP.
     # HOST=127.0.0.1 keeps :3000 bound strictly to loopback for Nginx.
     network_mode: host
     environment:
       - NODE_ENV=production
       - HOST=127.0.0.1
       - PORT=3000
-      - ANILIST_PROXY_URLS=${ANILIST_PROXY_URLS:-socks5h://127.0.0.1:40000,socks5h://127.0.0.1:10800}
+      - ANILIST_PROXY_URLS=${ANILIST_PROXY_URLS:-socks5h://127.0.0.1:10802,socks5h://127.0.0.1:10803,socks5h://127.0.0.1:10804,socks5h://127.0.0.1:10805,socks5h://127.0.0.1:10806,socks5h://127.0.0.1:10807,socks5h://127.0.0.1:10808,socks5h://127.0.0.1:10809,socks5h://127.0.0.1:10810,socks5h://127.0.0.1:40000,socks5h://127.0.0.1:10800}
     deploy:
       resources:
         limits:
